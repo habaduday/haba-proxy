@@ -1,0 +1,384 @@
+openapi: 3.0.3
+info:
+  title: habapa Agent API
+  description: |
+    HTTP API of the habapa proxy agent.
+
+    Every endpoint except the health check requires a bearer token in the
+    `Authorization` header.
+  version: 0.1.0
+security:
+  - bearerAuth: []
+paths:
+  /ping:
+    get:
+      summary: Health check
+      description: Reports that the agent is available. Does not require a token.
+      operationId: ping
+      security: []
+      tags:
+        - health
+      responses:
+        "200":
+          description: Service is available
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PingResponse"
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /info:
+    get:
+      summary: Agent information
+      description: Reports the agent version, server hostname, operating system, CPU architecture and operation catalog.
+      operationId: getInfo
+      tags:
+        - agent
+      responses:
+        "200":
+          description: Agent information
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Info"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /operations/echo_ok:
+    post:
+      summary: Start echo_ok operation
+      description: Starts the echo_ok operation as a background job and returns the queued job.
+      operationId: startEchoOk
+      tags:
+        - operations
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EchoOkRequest"
+      responses:
+        "202":
+          description: Job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: Malformed request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /jobs/{id}:
+    get:
+      summary: Get job status
+      description: Returns the current record of a job.
+      operationId: getJob
+      tags:
+        - jobs
+      parameters:
+        - name: id
+          in: path
+          description: Job identifier
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Job record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /jobs/{id}/output:
+    get:
+      summary: Read job output
+      description: Returns job output starting at the supplied byte offset.
+      operationId: getJobOutput
+      tags:
+        - jobs
+      parameters:
+        - name: id
+          in: path
+          description: Job identifier
+          required: true
+          schema:
+            type: string
+        - name: offset
+          in: query
+          description: Byte offset to read from
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Job output chunk
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobOutput"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: Invalid offset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /jobs/{id}/cancel:
+    post:
+      summary: Cancel job
+      description: Cancels a queued or running job. Finished jobs cannot be canceled.
+      operationId: cancelJob
+      tags:
+        - jobs
+      parameters:
+        - name: id
+          in: path
+          description: Job identifier
+          required: true
+          schema:
+            type: string
+      responses:
+        "202":
+          description: Job canceled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Job already finished
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+  schemas:
+    Error:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          description: Short error message
+          example: not found
+    PingResponse:
+      type: object
+      required:
+        - status
+        - service
+        - version
+        - hostname
+      properties:
+        status:
+          type: string
+          description: Service availability
+          example: available
+        service:
+          type: string
+          description: Service name
+          example: habapa
+        version:
+          type: string
+          description: Agent version
+          example: 0.1.0
+        hostname:
+          type: string
+          description: Server hostname
+          example: proxy-1
+    Operation:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          description: Operation name
+          example: echo_ok
+    Info:
+      type: object
+      required:
+        - version
+        - hostname
+        - os
+        - arch
+        - operations
+      properties:
+        version:
+          type: string
+          description: Agent version
+          example: 0.1.0
+        hostname:
+          type: string
+          description: Server hostname
+          example: proxy-1
+        os:
+          type: string
+          description: Operating system
+          example: linux
+        arch:
+          type: string
+          description: CPU architecture
+          example: amd64
+        operations:
+          type: array
+          description: Operation catalog
+          items:
+            $ref: "#/components/schemas/Operation"
+    JobStatus:
+      type: string
+      description: Job lifecycle status
+      enum:
+        - queued
+        - running
+        - succeeded
+        - failed
+        - canceled
+    Job:
+      type: object
+      required:
+        - id
+        - operation
+        - status
+        - createdAt
+      properties:
+        id:
+          type: string
+          description: Job identifier
+          example: 0123456789abcdef0123456789abcdef
+        operation:
+          type: string
+          description: Operation name
+          example: echo_ok
+        status:
+          $ref: "#/components/schemas/JobStatus"
+        createdAt:
+          type: string
+          format: date-time
+          description: Creation time
+        startedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Start time
+        finishedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Finish time
+        exitCode:
+          type: integer
+          nullable: true
+          description: Exit code when one applies
+        error:
+          type: string
+          nullable: true
+          description: Error message when the job failed
+        truncated:
+          type: boolean
+          description: Whether the captured output was truncated
+    JobOutput:
+      type: object
+      required:
+        - output
+        - offset
+      properties:
+        output:
+          type: string
+          description: Captured output starting at the requested offset
+        offset:
+          type: integer
+          description: Offset of the end of the returned data
+        truncated:
+          type: boolean
+          description: Whether the captured output was truncated
+    EchoOkRequest:
+      type: object
+      description: echo_ok takes no parameters
+      additionalProperties: false
