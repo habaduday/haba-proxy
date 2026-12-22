@@ -13,6 +13,8 @@ concurrency:
 
 permissions:
   contents: read
+  # Lets Codecov authenticate without a stored token.
+  id-token: write
 
 jobs:
   ci:
@@ -39,4 +41,9 @@ jobs:
           make lint
 
       - name: Test
-        run: make test
+        run: make test-cover
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage.out

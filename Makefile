@@ -3,7 +3,10 @@ GOTESTSUM_VERSION     := v1.13.0
 
 # Packages with hand-written code, used for coverage. Expanded lazily so that
 # targets which do not use it do not shell out to `go list`.
-APP_PACKAGES = $(shell go list ./... | grep -v -E '/gen|/testutil')
+APP_PACKAGES = $(shell go list ./... | grep -v -E '/internal/application/api/gen|/internal/domain/testutil')
+
+# The same packages as a comma-separated list, the form -coverpkg expects.
+APP_COVERPKG = $(shell go list ./... | grep -v -E '/internal/application/api/gen|/internal/domain/testutil' | paste -sd, -)
 
 # ----------
 # Setup
@@ -70,6 +73,13 @@ test:
 
 test-v:
 	gotestsum -- -v -race -coverprofile=coverage.out $(APP_PACKAGES)
+
+# -coverpkg measures hand-written packages as a whole, so cross-package tests
+# count towards coverage and the profile has a single project-wide total.
+.PHONY: test-cover
+
+test-cover:
+	go test -race -coverprofile=coverage.out -coverpkg=$(APP_COVERPKG) ./...
 
 # ----------
 # Check everything
