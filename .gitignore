@@ -200,3 +200,9 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
+# AI agent plans
+docs/plans/**/*
+docs/superpowers/**/*
+.opencode/plans/**/*
+.zcode/plans/**/*
+

@@ -1,0 +1,12 @@
+---
+all: false
+dir: "{{.InterfaceDir}}/testutil"
+filename: "mock_{{.InterfaceName | snakecase}}.go"
+pkgname: testutil
+formatter: goimports
+packages:
+  github.com/habaduday/haba-proxy/internal/domain:
+    interfaces:
+      JobStore:
+      JobService:
+      CommandExecutor:

@@ -176,19 +176,30 @@ func TestCalculateTotal_WhenValidNumbersThenExpectedTotal(t *testing.T) {
 - Write meaningful Godoc comments
 
 ## Package Organization
-- `cmd/siteapi/` - API server entry point
+- `cmd/habapm/` - Control plane entry point (placeholder)
+- `cmd/habapa/` - Proxy agent entry point: configuration, server, graceful shutdown
 - `internal/` - Private application code
-- `internal/domain/` - Domain models, errors, services, repository interfaces
-- `internal/application/adverts/` - ogen-generated HTTP layer, handlers, and router
-- `internal/infrastructure/repositories/` - PostgreSQL repository implementations
-- `migrations/` - Database migration files
+- `internal/domain/` - Domain models, errors, services, repository interfaces, job runner, operations catalog
+- `internal/application/api/` - ogen-generated HTTP layer, handlers, security handler, and router
+- `internal/application/api/gen/` - ogen-generated server code
+- `internal/infrastructure/command/` - Local command executor
+- `internal/infrastructure/jobstore/` - In-memory job store
+- `internal/domain/testutil/` - Generated mocks
+- `docs/` - Embedded OpenAPI specification (`docs/embed.go`)
 - `docs/openapi/` - OpenAPI specification
+- `migrations/` - Database migration files
+
+### Code Generation
+- `go generate ./internal/application/api/...` - Regenerate the ogen server from `docs/openapi/openapi.yml`
+- `go tool mockery` - Regenerate mocks configured in `.mockery.yml`
 
 ## Development Workflow
 1. Run `go mod tidy` after adding dependencies
 2. Run `go fmt` before committing
 3. Run `go vet` and `go test` before pushing
-4. Use meaningful commit messages
+4. Use Conventional Commits for all commit messages: `<type>(<optional scope>): <description>`
+   - Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`
+   - Example: `feat(agent): add echo_ok operation`
 5. Follow semantic versioning for releases
 
 ## Verification
