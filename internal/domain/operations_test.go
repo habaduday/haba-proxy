@@ -13,75 +13,53 @@ import (
 )
 
 type stubExecutor struct {
-	result domain.CommandResult
-	err    error
-	argv   []string
+	execution domain.Execution
+	err       error
+	argv      []string
 }
 
-func (s *stubExecutor) Run(_ context.Context, sink io.Writer, argv ...string) (domain.CommandResult, error) {
+func (s *stubExecutor) Start(_ context.Context, argv ...string) (domain.Execution, error) {
 	s.argv = append([]string(nil), argv...)
-	if sink != nil {
-		_, _ = io.WriteString(sink, s.result.Output)
-	}
-	return s.result, s.err
+	return s.execution, s.err
 }
 
-func TestNewEchoOkOperation_WhenExecutorSucceeds_ThenReturnsZeroExitCode(t *testing.T) {
+func TestNewEchoOkOperation_WhenStarted_ThenReturnsCommandExecution(t *testing.T) {
 	// Given
-	code := 0
-	executor := &stubExecutor{result: domain.CommandResult{Output: "OK\n", ExitCode: &code}}
+	execution := completedExecution("OK\n", 0)
+	executor := &stubExecutor{execution: execution}
 	op := domain.NewEchoOkOperation(executor)
 
 	// When
-	res, err := op.Run(context.Background(), io.Discard)
+	res, err := op.Run(context.Background())
 
 	// Then
 	require.NoError(t, err)
-	require.NotNil(t, res.ExitCode)
-	assert.Equal(t, 0, *res.ExitCode)
+	assert.Same(t, execution, res)
 	assert.Equal(t, []string{"echo", "OK"}, executor.argv)
 	assert.Empty(t, op.Locks)
+
+	outputBytes, readErr := io.ReadAll(res)
+	require.NoError(t, readErr)
+	require.NoError(t, res.Close())
+	exitCode, err := res.Wait()
+	require.NoError(t, err)
+	assert.Equal(t, "OK\n", string(outputBytes))
+	require.NotNil(t, exitCode)
+	assert.Equal(t, 0, *exitCode)
 }
 
-func TestNewEchoOkOperation_WhenExitCodeNegative_ThenReturnsError(t *testing.T) {
-	// Given: a process terminated by a signal yields a negative exit code.
-	code := -1
-	executor := &stubExecutor{result: domain.CommandResult{Output: "partial", ExitCode: &code}}
-	op := domain.NewEchoOkOperation(executor)
-
-	// When
-	_, err := op.Run(context.Background(), io.Discard)
-
-	// Then
-	require.Error(t, err)
-}
-
-func TestNewEchoOkOperation_WhenExitCodeNil_ThenReturnsError(t *testing.T) {
+func TestNewEchoOkOperation_WhenExecutorFailsToStart_ThenReturnsError(t *testing.T) {
 	// Given
-	executor := &stubExecutor{result: domain.CommandResult{Output: "partial"}}
+	startErr := errors.New("command failed")
+	executor := &stubExecutor{err: startErr}
 	op := domain.NewEchoOkOperation(executor)
 
 	// When
-	_, err := op.Run(context.Background(), io.Discard)
+	execution, err := op.Run(context.Background())
 
 	// Then
-	require.Error(t, err)
-}
-
-func TestNewEchoOkOperation_WhenExecutorFails_ThenReturnsError(t *testing.T) {
-	// Given
-	code := 0
-	executor := &stubExecutor{
-		result: domain.CommandResult{Output: "partial", ExitCode: &code},
-		err:    errors.New("command timed out"),
-	}
-	op := domain.NewEchoOkOperation(executor)
-
-	// When
-	_, err := op.Run(context.Background(), io.Discard)
-
-	// Then
-	require.Error(t, err)
+	assert.Nil(t, execution)
+	assert.ErrorIs(t, err, startErr)
 }
 
 func TestOperationCatalog_WhenDuplicateRegistered_ThenKeepsFirst(t *testing.T) {

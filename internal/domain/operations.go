@@ -2,22 +2,29 @@ package domain
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"io"
 )
 
 // EchoOkOperation is the name of the echo_ok operation.
 const EchoOkOperation = "echo_ok"
 
-// OperationResult is the outcome of an operation run.
-type OperationResult struct {
-	ExitCode  *int
-	Truncated bool
+// Execution is a running operation and its combined output stream.
+//
+// Callers must drain Read before or concurrently with Wait, because a full
+// output pipe can prevent the process from exiting. Close abandons the
+// execution, stops an active process and releases its resources. Wait reports
+// the exit code and any execution error after output has been drained. A nil
+// exit code means the exit code is unknown or unavailable. Callers must check
+// the returned error before treating a non-nil zero exit code as success.
+type Execution interface {
+	io.ReadCloser
+	Wait() (exitCode *int, err error)
 }
 
-// OperationFunc runs an operation and writes its output to output.
-type OperationFunc func(ctx context.Context, output io.Writer) (OperationResult, error)
+// OperationFunc starts an operation and returns its output stream. An
+// operation that composes multiple commands must close the active child when
+// its stream is closed, and stop starting new commands after cancellation.
+type OperationFunc func(ctx context.Context) (Execution, error)
 
 // Operation is a named piece of work the agent can run as a job.
 type Operation struct {
@@ -26,16 +33,9 @@ type Operation struct {
 	Run   OperationFunc
 }
 
-// CommandResult is the outcome of a local command execution.
-type CommandResult struct {
-	Output    string
-	ExitCode  *int
-	Truncated bool
-}
-
-// CommandExecutor runs local commands for operations.
+// CommandExecutor starts local commands for operations.
 type CommandExecutor interface {
-	Run(ctx context.Context, sink io.Writer, argv ...string) (CommandResult, error)
+	Start(ctx context.Context, argv ...string) (Execution, error)
 }
 
 // OperationCatalog maps operation names to their definitions.
@@ -80,26 +80,8 @@ func (c *OperationCatalog) Names() []string {
 func NewEchoOkOperation(executor CommandExecutor) Operation {
 	return Operation{
 		Name: EchoOkOperation,
-		Run: func(ctx context.Context, output io.Writer) (OperationResult, error) {
-			res, err := executor.Run(ctx, output, "echo", "OK")
-			result := OperationResult{
-				ExitCode:  res.ExitCode,
-				Truncated: res.Truncated,
-			}
-
-			if err != nil {
-				return result, err
-			}
-
-			if res.ExitCode == nil {
-				return result, errors.New("echo_ok exited without an exit code")
-			}
-
-			if *res.ExitCode != 0 {
-				return result, fmt.Errorf("echo_ok exited with code %d", *res.ExitCode)
-			}
-
-			return result, nil
+		Run: func(ctx context.Context) (Execution, error) {
+			return executor.Start(ctx, "echo", "OK")
 		},
 	}
 }

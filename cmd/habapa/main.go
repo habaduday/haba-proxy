@@ -74,12 +74,13 @@ func runContext(ctx context.Context, cfg *domain.AgentConfig, goLibCfg *config.C
 
 	// ---- Setup services ----
 
-	executor := command.New(command.Options{OutputLimit: cfg.OutputLimit})
+	executor := command.New(command.Options{})
 	catalog := domain.DefaultOperations(executor)
 
 	runner, err := domain.NewJobRunner(jobstore.NewMemory(), catalog, domain.RunnerConfig{
 		JobRetention: cfg.JobRetention,
 		JobMax:       cfg.JobMax,
+		OutputLimit:  cfg.OutputLimit,
 		OnError: func(err error) {
 			logger.Error("job runner error", zap.Error(err))
 		},

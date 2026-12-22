@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"sync"
 	"time"
@@ -23,6 +24,8 @@ type RunnerConfig struct {
 	JobRetention time.Duration
 	// JobMax is the maximum number of jobs kept.
 	JobMax int
+	// OutputLimit is the maximum number of output bytes retained per job.
+	OutputLimit int
 	// Now returns the current time. It defaults to time.Now and is used by
 	// tests to control time.
 	Now func() time.Time
@@ -39,12 +42,13 @@ type runningJob struct {
 // JobRunner runs operations as background jobs, serializing jobs that share
 // locks and keeping finished jobs under retention rules.
 type JobRunner struct {
-	store     JobStore
-	catalog   *OperationCatalog
-	retention time.Duration
-	maxJobs   int
-	now       func() time.Time
-	onError   func(error)
+	store       JobStore
+	catalog     *OperationCatalog
+	retention   time.Duration
+	maxJobs     int
+	outputLimit int
+	now         func() time.Time
+	onError     func(error)
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -73,6 +77,9 @@ func NewJobRunner(store JobStore, catalog *OperationCatalog, cfg RunnerConfig) (
 	if cfg.JobMax <= 0 {
 		return nil, fmt.Errorf("job max must be positive, got %d", cfg.JobMax)
 	}
+	if cfg.OutputLimit <= 0 {
+		return nil, fmt.Errorf("output limit must be positive, got %d", cfg.OutputLimit)
+	}
 
 	now := cfg.Now
 	if now == nil {
@@ -91,6 +98,7 @@ func NewJobRunner(store JobStore, catalog *OperationCatalog, cfg RunnerConfig) (
 		catalog:         catalog,
 		retention:       cfg.JobRetention,
 		maxJobs:         cfg.JobMax,
+		outputLimit:     cfg.OutputLimit,
 		now:             now,
 		onError:         onError,
 		baseCtx:         baseCtx,
@@ -310,14 +318,27 @@ func (r *JobRunner) scheduleLocked() []error {
 }
 
 func (r *JobRunner) execute(ctx context.Context, id string, op Operation) {
-	result, runErr := op.Run(ctx, jobOutputWriter{store: r.store, id: id})
+	output := newJobOutputWriter(r.store, id, r.outputLimit)
+	execution, runErr := op.Run(ctx)
+	if runErr == nil {
+		if execution == nil {
+			runErr = errors.New("operation returned a nil execution")
+		} else {
+			_, copyErr := io.Copy(output, execution)
+			_ = execution.Close()
+			output.exitCode, runErr = execution.Wait()
+			if copyErr != nil {
+				runErr = copyErr
+			}
+		}
+	}
 
 	r.mu.Lock()
 	r.finalizing[id] = true
 	canceled := r.cancelRequested[id] || ctx.Err() != nil
 	r.mu.Unlock()
 
-	finalizeErr := r.finalizeJob(id, result, runErr, canceled)
+	finalizeErr := r.finalizeJob(id, output.exitCode, runErr, canceled)
 
 	r.mu.Lock()
 	if rj, ok := r.running[id]; ok {
@@ -335,7 +356,7 @@ func (r *JobRunner) execute(ctx context.Context, id string, op Operation) {
 
 // finalizeJob retries transient store failures with a bounded, context-aware
 // policy. The job's locks are released by the caller on every path.
-func (r *JobRunner) finalizeJob(id string, result OperationResult, runErr error, canceled bool) error {
+func (r *JobRunner) finalizeJob(id string, exitCode *int, runErr error, canceled bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
 	defer cancel()
 
@@ -345,7 +366,7 @@ func (r *JobRunner) finalizeJob(id string, result OperationResult, runErr error,
 			return r.abandonUnfinalizedJob(id, wrapFinalizeError(id, err, lastErr))
 		}
 
-		done, err := r.tryFinalizeJob(ctx, id, result, runErr, canceled)
+		done, err := r.tryFinalizeJob(ctx, id, exitCode, runErr, canceled)
 		if done {
 			return nil
 		}
@@ -376,7 +397,7 @@ func (r *JobRunner) finalizeJob(id string, result OperationResult, runErr error,
 func (r *JobRunner) tryFinalizeJob(
 	ctx context.Context,
 	id string,
-	result OperationResult,
+	exitCode *int,
 	runErr error,
 	canceled bool,
 ) (bool, error) {
@@ -389,10 +410,7 @@ func (r *JobRunner) tryFinalizeJob(
 	}
 
 	job.FinishedAt = ptr(r.now())
-	job.ExitCode = result.ExitCode
-	if result.Truncated {
-		job.Truncated = true
-	}
+	job.ExitCode = exitCode
 
 	switch {
 	case canceled:
@@ -401,6 +419,12 @@ func (r *JobRunner) tryFinalizeJob(
 	case runErr != nil:
 		job.Status = JobStatusFailed
 		job.Error = runErr.Error()
+	case exitCode == nil:
+		job.Status = JobStatusFailed
+		job.Error = "operation exited without an exit code"
+	case *exitCode != 0:
+		job.Status = JobStatusFailed
+		job.Error = fmt.Sprintf("operation exited with code %d", *exitCode)
 	default:
 		job.Status = JobStatusSucceeded
 	}
@@ -549,19 +573,38 @@ func locksConflict(a, b map[string]struct{}) bool {
 }
 
 type jobOutputWriter struct {
-	store JobStore
-	id    string
+	store     JobStore
+	id        string
+	remaining int
+	truncated bool
+	exitCode  *int
 }
 
-func (w jobOutputWriter) Write(p []byte) (int, error) {
-	if err := w.store.AppendOutput(context.Background(), w.id, p); err != nil {
-		return 0, err
+func newJobOutputWriter(store JobStore, id string, limit int) *jobOutputWriter {
+	return &jobOutputWriter{store: store, id: id, remaining: limit}
+}
+
+func (w *jobOutputWriter) Write(p []byte) (int, error) {
+	kept := p
+	if len(kept) > w.remaining {
+		kept = kept[:w.remaining]
 	}
-	return len(p), nil
-}
 
-func (w jobOutputWriter) MarkTruncated() error {
-	return w.store.SetTruncated(context.Background(), w.id)
+	if len(kept) > 0 {
+		if err := w.store.AppendOutput(context.Background(), w.id, kept); err != nil {
+			return 0, err
+		}
+		w.remaining -= len(kept)
+	}
+
+	if len(kept) < len(p) && !w.truncated {
+		if err := w.store.SetTruncated(context.Background(), w.id); err != nil {
+			return 0, err
+		}
+		w.truncated = true
+	}
+
+	return len(p), nil
 }
 
 func newJobID() (string, error) {

@@ -2,6 +2,7 @@ package command_test
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,96 +18,91 @@ import (
 	"github.com/habaduday/haba-proxy/internal/infrastructure/command"
 )
 
-func TestExecutor_Run_WhenSimpleCommand_ThenSucceeds(t *testing.T) {
+func runCommand(t *testing.T, ctx context.Context, executor *command.Executor, argv ...string) (string, *int, error) {
+	t.Helper()
+	execution, err := executor.Start(ctx, argv...)
+	if err != nil {
+		return "", nil, err
+	}
+
+	output, readErr := io.ReadAll(execution)
+	require.NoError(t, readErr)
+	exitCode, waitErr := execution.Wait()
+	require.NoError(t, execution.Close())
+	return string(output), exitCode, waitErr
+}
+
+func TestExecutor_Start_WhenSimpleCommand_ThenStreamsOutputAndSucceeds(t *testing.T) {
 	// Given
-	runner := command.New(command.Options{})
-	ctx := context.Background()
+	executor := command.New(command.Options{})
 
 	// When
-	res, err := runner.Run(ctx, nil, "echo", "OK")
+	output, exitCode, err := runCommand(t, context.Background(), executor, "echo", "OK")
 
 	// Then
 	require.NoError(t, err)
-	require.NotNil(t, res.ExitCode)
-	assert.Equal(t, 0, *res.ExitCode)
-	assert.Equal(t, "OK\n", res.Output)
-	assert.False(t, res.Truncated)
+	require.NotNil(t, exitCode)
+	assert.Equal(t, 0, *exitCode)
+	assert.Equal(t, "OK\n", output)
 }
 
-func TestExecutor_Run_WhenNonZeroExit_ThenReportsExitCodeAndOutput(t *testing.T) {
+func TestExecutor_Start_WhenNonZeroExit_ThenReportsExitCodeAndOutput(t *testing.T) {
 	// Given
-	runner := command.New(command.Options{})
-	ctx := context.Background()
+	executor := command.New(command.Options{})
 
 	// When
-	res, err := runner.Run(ctx, nil, "sh", "-c", "echo boom; exit 3")
+	output, exitCode, err := runCommand(t, context.Background(), executor, "sh", "-c", "echo boom; exit 3")
 
 	// Then
 	require.NoError(t, err)
-	require.NotNil(t, res.ExitCode)
-	assert.Equal(t, 3, *res.ExitCode)
-	assert.Equal(t, "boom\n", res.Output)
+	require.NotNil(t, exitCode)
+	assert.Equal(t, 3, *exitCode)
+	assert.Equal(t, "boom\n", output)
 }
 
-func TestExecutor_Run_WhenShellSyntaxArgument_ThenPassedUnchanged(t *testing.T) {
+func TestExecutor_Start_WhenShellSyntaxArgument_ThenPassedUnchanged(t *testing.T) {
 	// Given
-	runner := command.New(command.Options{})
-	ctx := context.Background()
+	executor := command.New(command.Options{})
 	arg := "a;b|c$(echo nope)&&d"
 
 	// When
-	res, err := runner.Run(ctx, nil, "printf", "%s", arg)
+	output, exitCode, err := runCommand(t, context.Background(), executor, "printf", "%s", arg)
 
 	// Then
 	require.NoError(t, err)
-	require.NotNil(t, res.ExitCode)
-	assert.Equal(t, 0, *res.ExitCode)
-	assert.Equal(t, arg, res.Output)
+	require.NotNil(t, exitCode)
+	assert.Equal(t, 0, *exitCode)
+	assert.Equal(t, arg, output)
 }
 
-func TestExecutor_Run_WhenProgramMissing_ThenReturnsErrorNamingProgram(t *testing.T) {
+func TestExecutor_Start_WhenProgramMissing_ThenReturnsErrorNamingProgram(t *testing.T) {
 	// Given
-	runner := command.New(command.Options{})
-	ctx := context.Background()
+	executor := command.New(command.Options{})
 
 	// When
-	res, err := runner.Run(ctx, nil, "habapa-definitely-missing-program")
+	execution, err := executor.Start(context.Background(), "habapa-definitely-missing-program")
 
 	// Then
+	assert.Nil(t, execution)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, exec.ErrNotFound)
 	assert.Contains(t, err.Error(), "habapa-definitely-missing-program")
-	assert.Nil(t, res.ExitCode)
 }
 
-func TestExecutor_Run_WhenOutputExceedsLimit_ThenKeepsPrefixAndMarksTruncated(t *testing.T) {
-	// Given
-	runner := command.New(command.Options{OutputLimit: 10})
-	ctx := context.Background()
-
-	// When
-	res, err := runner.Run(ctx, nil, "sh", "-c", "printf '0123456789abcdef'")
-
-	// Then
-	require.NoError(t, err)
-	require.NotNil(t, res.ExitCode)
-	assert.Equal(t, 0, *res.ExitCode)
-	assert.True(t, res.Truncated)
-	assert.Equal(t, "0123456789", res.Output)
-}
-
-func TestExecutor_Run_WhenCanceled_ThenStopsChildProcess(t *testing.T) {
+func TestExecutor_Start_WhenCanceled_ThenStopsChildProcess(t *testing.T) {
 	// Given
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "child.pid")
-	runner := command.New(command.Options{})
+	executor := command.New(command.Options{})
 	ctx, cancel := context.WithCancel(context.Background())
+	execution, err := executor.Start(ctx, "sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
+	require.NoError(t, err)
 
-	// When
-	resultCh := make(chan error, 1)
+	// Read output while waiting for the child to start.
+	outputDone := make(chan error, 1)
 	go func() {
-		_, err := runner.Run(ctx, nil, "sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
-		resultCh <- err
+		_, readErr := io.Copy(io.Discard, execution)
+		outputDone <- readErr
 	}()
 
 	require.Eventually(t, func() bool {
@@ -123,42 +119,126 @@ func TestExecutor_Run_WhenCanceled_ThenStopsChildProcess(t *testing.T) {
 	childPID, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
 	require.NoError(t, err)
 
+	// When
 	cancel()
-	err = <-resultCh
+	require.NoError(t, <-outputDone)
+	_, waitErr := execution.Wait()
 
 	// Then
-	require.Error(t, err)
-	assert.ErrorIs(t, err, context.Canceled)
+	require.Error(t, waitErr)
+	assert.ErrorIs(t, waitErr, context.Canceled)
+	require.NoError(t, execution.Close())
 	require.Eventually(t, func() bool {
 		return syscall.Kill(childPID, 0) == syscall.ESRCH
 	}, 2*time.Second, 20*time.Millisecond)
 }
 
-func TestExecutor_Run_WhenTimeoutExceeded_ThenReturnsTimeoutError(t *testing.T) {
+func TestExecutor_Start_WhenTimeoutExceeded_ThenReturnsTimeoutError(t *testing.T) {
 	// Given
-	runner := command.New(command.Options{Timeout: 100 * time.Millisecond})
-	ctx := context.Background()
+	executor := command.New(command.Options{Timeout: 100 * time.Millisecond})
 
 	// When
 	start := time.Now()
-	res, err := runner.Run(ctx, nil, "sleep", "5")
+	output, exitCode, err := runCommand(t, context.Background(), executor, "sleep", "5")
 
 	// Then
 	require.Error(t, err)
 	assert.ErrorIs(t, err, command.ErrTimeout)
 	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.Nil(t, res.ExitCode)
+	assert.Nil(t, exitCode)
+	assert.Empty(t, output)
 }
 
-func TestExecutor_Run_WhenOutputOnBothStreams_ThenCombined(t *testing.T) {
+func TestExecutor_Start_WhenOutputOnBothStreams_ThenCombined(t *testing.T) {
 	// Given
-	runner := command.New(command.Options{})
-	ctx := context.Background()
+	executor := command.New(command.Options{})
 
 	// When
-	res, err := runner.Run(ctx, nil, "sh", "-c", "echo out; echo err >&2")
+	output, exitCode, err := runCommand(t, context.Background(), executor, "sh", "-c", "echo out; echo err >&2")
 
 	// Then
 	require.NoError(t, err)
-	assert.Equal(t, "out\nerr\n", res.Output)
+	require.NotNil(t, exitCode)
+	assert.Equal(t, 0, *exitCode)
+	assert.Equal(t, "out\nerr\n", output)
+}
+
+func TestExecutor_Start_WhenProcessRuns_ThenOutputIsAvailableBeforeCompletion(t *testing.T) {
+	// Given
+	executor := command.New(command.Options{Timeout: 30 * time.Second})
+	execution, err := executor.Start(context.Background(), "sh", "-c", "printf ready; sleep 30")
+	require.NoError(t, err)
+
+	// When
+	output := make([]byte, len("ready"))
+	_, err = io.ReadFull(execution, output)
+
+	// Then
+	require.NoError(t, err)
+	assert.Equal(t, "ready", string(output))
+	require.NoError(t, execution.Close())
+	_, waitErr := execution.Wait()
+	assert.ErrorIs(t, waitErr, context.Canceled)
+}
+
+func TestExecutor_Start_WhenClosedBeforeCompletion_ThenStopsChildProcess(t *testing.T) {
+	// Given
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	executor := command.New(command.Options{Timeout: 30 * time.Second})
+	execution, err := executor.Start(context.Background(), "sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(pidFile)
+		return err == nil && len(data) > 0
+	}, 2*time.Second, 20*time.Millisecond)
+	pidData, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
+	require.NoError(t, err)
+
+	// When
+	require.NoError(t, execution.Close())
+	_, waitErr := execution.Wait()
+
+	// Then
+	assert.ErrorIs(t, waitErr, context.Canceled)
+	require.Eventually(t, func() bool {
+		return syscall.Kill(childPID, 0) == syscall.ESRCH
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestExecutor_Start_WhenProcessKilledBySignal_ThenReturnsAbnormalTerminationError(t *testing.T) {
+	// Given
+	executor := command.New(command.Options{Timeout: 30 * time.Second})
+
+	// When
+	output, exitCode, err := runCommand(t, context.Background(), executor, "sh", "-c", "echo before; kill -TERM $$")
+
+	// Then
+	require.Error(t, err)
+	assert.ErrorIs(t, err, command.ErrAbnormalTermination)
+	require.NotNil(t, exitCode)
+	assert.Negative(t, *exitCode)
+	assert.Contains(t, output, "before")
+}
+
+func TestExecutor_Start_WhenCalledTwiceAfterCompletion_ThenReturnsSameResult(t *testing.T) {
+	// Given
+	executor := command.New(command.Options{})
+	execution, err := executor.Start(context.Background(), "echo", "OK")
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, execution)
+	require.NoError(t, err)
+	firstCode, firstErr := execution.Wait()
+
+	// When
+	secondCode, secondErr := execution.Wait()
+	require.NoError(t, execution.Close())
+	require.NoError(t, execution.Close())
+
+	// Then
+	assert.Equal(t, firstCode, secondCode)
+	assert.Equal(t, firstErr, secondErr)
 }

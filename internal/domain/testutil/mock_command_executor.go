@@ -6,7 +6,6 @@ package testutil
 
 import (
 	"context"
-	"io"
 
 	"github.com/habaduday/haba-proxy/internal/domain"
 	mock "github.com/stretchr/testify/mock"
@@ -48,83 +47,79 @@ func (_m *MockCommandExecutor) EXPECT() *MockCommandExecutor_Expecter {
 	return &MockCommandExecutor_Expecter{mock: &_m.Mock}
 }
 
-// Run provides a mock function for the type MockCommandExecutor
-func (_mock *MockCommandExecutor) Run(ctx context.Context, sink io.Writer, argv ...string) (domain.CommandResult, error) {
+// Start provides a mock function for the type MockCommandExecutor
+func (_mock *MockCommandExecutor) Start(ctx context.Context, argv ...string) (domain.Execution, error) {
 	var tmpRet mock.Arguments
 	if len(argv) > 0 {
-		tmpRet = _mock.Called(ctx, sink, argv)
+		tmpRet = _mock.Called(ctx, argv)
 	} else {
-		tmpRet = _mock.Called(ctx, sink)
+		tmpRet = _mock.Called(ctx)
 	}
 	ret := tmpRet
 
 	if len(ret) == 0 {
-		panic("no return value specified for Run")
+		panic("no return value specified for Start")
 	}
 
-	var r0 domain.CommandResult
+	var r0 domain.Execution
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, io.Writer, ...string) (domain.CommandResult, error)); ok {
-		return returnFunc(ctx, sink, argv...)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, ...string) (domain.Execution, error)); ok {
+		return returnFunc(ctx, argv...)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, io.Writer, ...string) domain.CommandResult); ok {
-		r0 = returnFunc(ctx, sink, argv...)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, ...string) domain.Execution); ok {
+		r0 = returnFunc(ctx, argv...)
 	} else {
-		r0 = ret.Get(0).(domain.CommandResult)
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(domain.Execution)
+		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, io.Writer, ...string) error); ok {
-		r1 = returnFunc(ctx, sink, argv...)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, ...string) error); ok {
+		r1 = returnFunc(ctx, argv...)
 	} else {
 		r1 = ret.Error(1)
 	}
 	return r0, r1
 }
 
-// MockCommandExecutor_Run_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Run'
-type MockCommandExecutor_Run_Call struct {
+// MockCommandExecutor_Start_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Start'
+type MockCommandExecutor_Start_Call struct {
 	*mock.Call
 }
 
-// Run is a helper method to define mock.On call
+// Start is a helper method to define mock.On call
 //   - ctx context.Context
-//   - sink io.Writer
 //   - argv ...string
-func (_e *MockCommandExecutor_Expecter) Run(ctx any, sink any, argv ...any) *MockCommandExecutor_Run_Call {
-	return &MockCommandExecutor_Run_Call{Call: _e.mock.On("Run",
-		append([]any{ctx, sink}, argv...)...)}
+func (_e *MockCommandExecutor_Expecter) Start(ctx any, argv ...any) *MockCommandExecutor_Start_Call {
+	return &MockCommandExecutor_Start_Call{Call: _e.mock.On("Start",
+		append([]any{ctx}, argv...)...)}
 }
 
-func (_c *MockCommandExecutor_Run_Call) Run(run func(ctx context.Context, sink io.Writer, argv ...string)) *MockCommandExecutor_Run_Call {
+func (_c *MockCommandExecutor_Start_Call) Run(run func(ctx context.Context, argv ...string)) *MockCommandExecutor_Start_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 io.Writer
-		if args[1] != nil {
-			arg1 = args[1].(io.Writer)
-		}
-		var arg2 []string
+		var arg1 []string
 		var variadicArgs []string
-		if len(args) > 2 {
-			variadicArgs = args[2].([]string)
+		if len(args) > 1 {
+			variadicArgs = args[1].([]string)
 		}
-		arg2 = variadicArgs
+		arg1 = variadicArgs
 		run(
 			arg0,
-			arg1,
-			arg2...,
+			arg1...,
 		)
 	})
 	return _c
 }
 
-func (_c *MockCommandExecutor_Run_Call) Return(commandResult domain.CommandResult, err error) *MockCommandExecutor_Run_Call {
-	_c.Call.Return(commandResult, err)
+func (_c *MockCommandExecutor_Start_Call) Return(execution domain.Execution, err error) *MockCommandExecutor_Start_Call {
+	_c.Call.Return(execution, err)
 	return _c
 }
 
-func (_c *MockCommandExecutor_Run_Call) RunAndReturn(run func(ctx context.Context, sink io.Writer, argv ...string) (domain.CommandResult, error)) *MockCommandExecutor_Run_Call {
+func (_c *MockCommandExecutor_Start_Call) RunAndReturn(run func(ctx context.Context, argv ...string) (domain.Execution, error)) *MockCommandExecutor_Start_Call {
 	_c.Call.Return(run)
 	return _c
 }

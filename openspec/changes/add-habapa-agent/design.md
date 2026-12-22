@@ -113,7 +113,8 @@ The executor in `internal/infrastructure/command` wraps `os/exec`:
 
 - `argv[0]` is the program and the rest are its arguments; no shell is involved.
 - The command runs in a new process group so that stopping it can reach every process it started.
-- The output of both streams is captured together into a bounded buffer; when the limit is reached the executor stops storing output and marks the result as truncated, and the command keeps running.
+- Both output streams are exposed through the returned execution's `io.ReadCloser`. The execution's `Wait` method reports its exit code and error after the caller drains the stream. Closing an unfinished execution stops and reaps its process group.
+- The job runner drains output into one bounded buffer per job. When the limit is reached, it keeps the prefix, discards later bytes while continuing to drain the command, and marks the job as truncated.
 - A timeout is enforced with a context deadline. On timeout or cancellation the whole process group receives a kill signal.
 - The environment is fixed to a minimal set with a standard `PATH`.
 

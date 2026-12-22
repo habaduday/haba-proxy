@@ -46,12 +46,6 @@ type JobOutput struct {
 	Truncated bool
 }
 
-// TruncationObserver is implemented by output sinks that need to be notified
-// as soon as the output limit is reached.
-type TruncationObserver interface {
-	MarkTruncated() error
-}
-
 // JobStore persists jobs and their output.
 //
 // SetTruncated records that the output of a job was truncated so that

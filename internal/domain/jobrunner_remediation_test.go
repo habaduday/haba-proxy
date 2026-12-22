@@ -3,7 +3,6 @@ package domain_test
 import (
 	"context"
 	"errors"
-	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,7 +27,8 @@ type failingStore struct {
 	updateErr      error
 	failUpdate     func(job domain.Job) bool
 
-	listErr error
+	listErr   error
+	appendErr error
 
 	getErr error
 }
@@ -46,6 +46,13 @@ func (s *failingStore) Update(ctx context.Context, job domain.Job) error {
 		return s.updateErr
 	}
 	return s.Memory.Update(ctx, job)
+}
+
+func (s *failingStore) AppendOutput(ctx context.Context, id string, data []byte) error {
+	if s.appendErr != nil {
+		return s.appendErr
+	}
+	return s.Memory.AppendOutput(ctx, id, data)
 }
 
 func (s *failingStore) List(ctx context.Context) ([]domain.Job, error) {
@@ -68,11 +75,11 @@ func TestJobRunner_Shutdown_WhenOperationActive_ThenCancelsAndWaitsForFinalState
 	stopped := make(chan struct{})
 	op := domain.Operation{
 		Name: "long",
-		Run: func(ctx context.Context, _ io.Writer) (domain.OperationResult, error) {
+		Run: func(ctx context.Context) (domain.Execution, error) {
 			close(started)
 			<-ctx.Done()
 			close(stopped)
-			return domain.OperationResult{}, ctx.Err()
+			return blockingExecution(ctx, ""), nil
 		},
 	}
 	runner, _ := newTestRunner(t, op)
@@ -102,8 +109,8 @@ func TestJobRunner_Shutdown_WhenStartAfterShutdown_ThenRejectsWithoutCreatingJob
 	// Given
 	op := domain.Operation{
 		Name: "quick",
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
-			return domain.OperationResult{}, nil
+		Run: func(context.Context) (domain.Execution, error) {
+			return completedExecution("", 0), nil
 		},
 	}
 	runner, store := newTestRunner(t, op)
@@ -127,18 +134,18 @@ func TestJobRunner_Shutdown_WhenQueuedJobExists_ThenQueuedJobDoesNotStart(t *tes
 	first := domain.Operation{
 		Name:  "first",
 		Locks: []string{"apt"},
-		Run: func(ctx context.Context, _ io.Writer) (domain.OperationResult, error) {
+		Run: func(ctx context.Context) (domain.Execution, error) {
 			close(started)
 			<-ctx.Done()
-			return domain.OperationResult{}, ctx.Err()
+			return blockingExecution(ctx, ""), nil
 		},
 	}
 	second := domain.Operation{
 		Name:  "second",
 		Locks: []string{"apt"},
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
+		Run: func(context.Context) (domain.Execution, error) {
 			queuedRan.Store(true)
-			return domain.OperationResult{}, nil
+			return completedExecution("", 0), nil
 		},
 	}
 	runner, _ := newTestRunner(t, first, second)
@@ -171,10 +178,10 @@ func TestJobRunner_Shutdown_WhenContextExpires_ThenReturnsError(t *testing.T) {
 	release := make(chan struct{})
 	op := domain.Operation{
 		Name: "stubborn",
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
+		Run: func(context.Context) (domain.Execution, error) {
 			close(started)
 			<-release
-			return domain.OperationResult{}, nil
+			return completedExecution("", 0), nil
 		},
 	}
 	runner, _ := newTestRunner(t, op)
@@ -199,8 +206,8 @@ func TestJobRunner_StartAndShutdown_WhenConcurrent_ThenNoDeadlock(t *testing.T) 
 	// Given
 	op := domain.Operation{
 		Name: "quick",
-		Run: func(ctx context.Context, _ io.Writer) (domain.OperationResult, error) {
-			return domain.OperationResult{}, ctx.Err()
+		Run: func(ctx context.Context) (domain.Execution, error) {
+			return blockingExecution(ctx, ""), nil
 		},
 	}
 	runner, _ := newTestRunner(t, op)
@@ -229,8 +236,8 @@ func TestJobRunner_Execute_WhenFinalUpdateFailsTransiently_ThenRetriesAndSucceed
 	// Given
 	op := domain.Operation{
 		Name: "quick",
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
-			return domain.OperationResult{}, nil
+		Run: func(context.Context) (domain.Execution, error) {
+			return completedExecution("", 0), nil
 		},
 	}
 	store := &failingStore{
@@ -247,6 +254,7 @@ func TestJobRunner_Execute_WhenFinalUpdateFailsTransiently_ThenRetriesAndSucceed
 	runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(op), domain.RunnerConfig{
 		JobRetention: time.Hour,
 		JobMax:       10,
+		OutputLimit:  1024,
 		OnError: func(err error) {
 			reportedMu.Lock()
 			reported = append(reported, err)
@@ -276,18 +284,18 @@ func TestJobRunner_Execute_WhenFinalUpdateAlwaysFails_ThenReportsErrorAndRelease
 	first := domain.Operation{
 		Name:  "first",
 		Locks: []string{"apt"},
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
+		Run: func(context.Context) (domain.Execution, error) {
 			close(started)
 			<-release
-			return domain.OperationResult{}, nil
+			return completedExecution("", 0), nil
 		},
 	}
 	second := domain.Operation{
 		Name:  "second",
 		Locks: []string{"apt"},
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
+		Run: func(context.Context) (domain.Execution, error) {
 			secondRan.Store(true)
-			return domain.OperationResult{}, nil
+			return completedExecution("", 0), nil
 		},
 	}
 	store := &failingStore{
@@ -303,6 +311,7 @@ func TestJobRunner_Execute_WhenFinalUpdateAlwaysFails_ThenReportsErrorAndRelease
 	runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(first, second), domain.RunnerConfig{
 		JobRetention: time.Hour,
 		JobMax:       10,
+		OutputLimit:  1024,
 		OnError: func(err error) {
 			select {
 			case reported <- err:
@@ -337,17 +346,49 @@ func TestJobRunner_Execute_WhenFinalUpdateAlwaysFails_ThenReportsErrorAndRelease
 	require.ErrorIs(t, err, domain.ErrJobNotFound)
 }
 
-func TestJobRunner_ReadOutput_WhenRunningJobExceedsLimit_ThenTruncatedReportedImmediately(t *testing.T) {
+func TestJobRunner_Execute_WhenOutputStoreFails_ThenClosesExecutionAndReportsOriginalError(t *testing.T) {
 	// Given
-	executor := command.New(command.Options{OutputLimit: 5, Timeout: 30 * time.Second})
+	storeErr := errors.New("output store failed")
+	execution := completedExecution("output", 0)
 	op := domain.Operation{
-		Name: "chatty",
-		Run: func(ctx context.Context, out io.Writer) (domain.OperationResult, error) {
-			res, err := executor.Run(ctx, out, "sh", "-c", "printf '0123456789'; sleep 30")
-			return domain.OperationResult{ExitCode: res.ExitCode, Truncated: res.Truncated}, err
+		Name: "write",
+		Run: func(context.Context) (domain.Execution, error) {
+			return execution, nil
 		},
 	}
-	runner, _ := newTestRunner(t, op)
+	runner, err := startRunner(&failingStore{Memory: jobstore.NewMemory(), appendErr: storeErr}, 1024, op)
+	require.NoError(t, err)
+
+	// When
+	job, err := runner.Start(context.Background(), "write")
+	require.NoError(t, err)
+	got := waitForStatus(t, runner, job.ID, domain.JobStatusFailed)
+
+	// Then
+	assert.Contains(t, got.Error, storeErr.Error())
+	select {
+	case <-execution.closed:
+	default:
+		t.Fatal("execution was not closed after output store failure")
+	}
+	select {
+	case <-execution.done:
+	default:
+		t.Fatal("execution was not reaped after output store failure")
+	}
+}
+
+func TestJobRunner_ReadOutput_WhenRunningJobExceedsLimit_ThenTruncatedReportedImmediately(t *testing.T) {
+	// Given
+	executor := command.New(command.Options{Timeout: 30 * time.Second})
+	op := domain.Operation{
+		Name: "chatty",
+		Run: func(ctx context.Context) (domain.Execution, error) {
+			return executor.Start(ctx, "sh", "-c", "printf '0123456789'; sleep 30")
+		},
+	}
+	runner, err := startRunner(jobstore.NewMemory(), 5, op)
+	require.NoError(t, err)
 
 	// When
 	job, err := runner.Start(context.Background(), "chatty")
@@ -393,17 +434,17 @@ func TestJobRunner_Cancel_WhenQueuedTwice_ThenSecondReturnsJobFinished(t *testin
 	first := domain.Operation{
 		Name:  "first",
 		Locks: []string{"apt"},
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
+		Run: func(context.Context) (domain.Execution, error) {
 			close(started)
 			<-release
-			return domain.OperationResult{}, nil
+			return completedExecution("", 0), nil
 		},
 	}
 	second := domain.Operation{
 		Name:  "second",
 		Locks: []string{"apt"},
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
-			return domain.OperationResult{}, nil
+		Run: func(context.Context) (domain.Execution, error) {
+			return completedExecution("", 0), nil
 		},
 	}
 	runner, _ := newTestRunner(t, first, second)
@@ -431,8 +472,8 @@ func TestJobRunner_Start_WhenSchedulerListFails_ThenReportsError(t *testing.T) {
 	// Given
 	op := domain.Operation{
 		Name: "quick",
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
-			return domain.OperationResult{}, nil
+		Run: func(context.Context) (domain.Execution, error) {
+			return completedExecution("", 0), nil
 		},
 	}
 	store := &failingStore{
@@ -444,6 +485,7 @@ func TestJobRunner_Start_WhenSchedulerListFails_ThenReportsError(t *testing.T) {
 	runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(op), domain.RunnerConfig{
 		JobRetention: time.Hour,
 		JobMax:       10,
+		OutputLimit:  1024,
 		OnError: func(err error) {
 			select {
 			case reported <- err:
@@ -475,18 +517,18 @@ func TestJobRunner_Execute_WhenCanceledAndFinalUpdateFails_ThenReportsErrorAndRe
 	first := domain.Operation{
 		Name:  "first",
 		Locks: []string{"apt"},
-		Run: func(ctx context.Context, _ io.Writer) (domain.OperationResult, error) {
+		Run: func(ctx context.Context) (domain.Execution, error) {
 			close(started)
 			<-ctx.Done()
-			return domain.OperationResult{}, ctx.Err()
+			return blockingExecution(ctx, ""), nil
 		},
 	}
 	second := domain.Operation{
 		Name:  "second",
 		Locks: []string{"apt"},
-		Run: func(_ context.Context, _ io.Writer) (domain.OperationResult, error) {
+		Run: func(context.Context) (domain.Execution, error) {
 			secondRan.Store(true)
-			return domain.OperationResult{}, nil
+			return completedExecution("", 0), nil
 		},
 	}
 	store := &failingStore{
@@ -502,6 +544,7 @@ func TestJobRunner_Execute_WhenCanceledAndFinalUpdateFails_ThenReportsErrorAndRe
 	runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(first, second), domain.RunnerConfig{
 		JobRetention: time.Hour,
 		JobMax:       10,
+		OutputLimit:  1024,
 		OnError: func(err error) {
 			select {
 			case reported <- err:
@@ -542,9 +585,8 @@ func TestJobRunner_Start_WhenCommandKilledBySignal_ThenJobFailed(t *testing.T) {
 	executor := command.New(command.Options{Timeout: 30 * time.Second})
 	op := domain.Operation{
 		Name: "killed",
-		Run: func(ctx context.Context, out io.Writer) (domain.OperationResult, error) {
-			res, err := executor.Run(ctx, out, "sh", "-c", "kill -9 $$")
-			return domain.OperationResult{ExitCode: res.ExitCode, Truncated: res.Truncated}, err
+		Run: func(ctx context.Context) (domain.Execution, error) {
+			return executor.Start(ctx, "sh", "-c", "kill -9 $$")
 		},
 	}
 	runner, _ := newTestRunner(t, op)

@@ -1,10 +1,9 @@
-// Package command provides a local command executor that runs argument lists
-// without a shell, bounds captured output, enforces a timeout and stops the
-// whole process group on timeout or cancellation.
+// Package command provides a local command executor that streams argument-list
+// execution without a shell, enforces a timeout and stops the whole process
+// group on timeout, cancellation or abandonment.
 package command
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -30,9 +29,6 @@ const (
 	// DefaultTimeout is used when no timeout is configured.
 	DefaultTimeout = 10 * time.Minute
 
-	// DefaultOutputLimit is used when no output limit is configured.
-	DefaultOutputLimit = 1048576
-
 	waitDelay = 2 * time.Second
 )
 
@@ -48,18 +44,11 @@ type Options struct {
 	// Timeout is the maximum duration of a single command. A non-positive
 	// value selects DefaultTimeout.
 	Timeout time.Duration
-	// OutputLimit is the maximum number of output bytes kept. A non-positive
-	// value selects DefaultOutputLimit.
-	OutputLimit int
 }
-
-// Result describes the outcome of a command.
-type Result = domain.CommandResult
 
 // Executor runs local commands.
 type Executor struct {
-	timeout     time.Duration
-	outputLimit int
+	timeout time.Duration
 }
 
 // New creates an Executor with the given options.
@@ -69,104 +58,167 @@ func New(opts Options) *Executor {
 		timeout = DefaultTimeout
 	}
 
-	outputLimit := opts.OutputLimit
-	if outputLimit <= 0 {
-		outputLimit = DefaultOutputLimit
-	}
-
-	return &Executor{
-		timeout:     timeout,
-		outputLimit: outputLimit,
-	}
+	return &Executor{timeout: timeout}
 }
 
-// Run executes the argument list argv without invoking a shell. argv[0] is
-// the program and the remaining elements are passed as arguments unchanged.
-//
-// When sink is non-nil, the kept output is also written to it as it is
-// captured, so a caller can expose output incrementally while the command
-// runs. A sink write failure stops the whole process group and is returned as
-// the command error.
-func (e *Executor) Run(ctx context.Context, sink io.Writer, argv ...string) (Result, error) {
+// Start executes argv without invoking a shell and returns its combined output
+// stream. The caller must drain the stream before or concurrently with Wait.
+// Closing an unfinished execution stops its process group and reaps it.
+func (e *Executor) Start(ctx context.Context, argv ...string) (domain.Execution, error) {
 	if len(argv) == 0 {
-		return Result{}, errors.New("command argument list is empty")
+		return nil, errors.New("command argument list is empty")
 	}
 
 	program, err := lookPath(argv[0])
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, e.timeout)
-	defer cancel()
-
-	buf := newBoundedBuffer(e.outputLimit, sink)
 
 	// #nosec G204 -- the program and arguments come from the fixed operation
 	// catalog, never from client input; no shell is involved.
 	cmd := exec.CommandContext(runCtx, program, argv[1:]...)
 	cmd.Env = []string{"PATH=" + StandardPath}
-	cmd.Stdout = buf
-	cmd.Stderr = buf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = waitDelay
 
-	var stopped atomic.Bool
-	cmd.Cancel = func() error {
-		stopped.Store(true)
+	stop := func() {
 		stopProcessGroup(cmd.Process.Pid)
+	}
+	cmd.Cancel = func() error {
+		stop()
 		return nil
 	}
 
+	// An explicit child pipe preserves the combined stdout/stderr stream and
+	// does not create the hidden output-copy goroutines used by exec.Cmd for
+	// arbitrary io.Writers. The parent never writes to this pipe.
+	outputReader, outputWriter, err := os.Pipe()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to create output pipe for program %q: %w", argv[0], err)
+	}
+	cmd.Stdout = outputWriter
+	cmd.Stderr = outputWriter
+
 	if err := cmd.Start(); err != nil {
-		return buf.result(nil), fmt.Errorf("failed to start program %q: %w", argv[0], err)
+		cancel()
+		_ = outputReader.Close()
+		_ = outputWriter.Close()
+		return nil, fmt.Errorf("failed to start program %q: %w", argv[0], err)
 	}
-
-	waitDone := make(chan struct{})
-	var watcher sync.WaitGroup
-	watcher.Add(1)
-	go func() {
-		defer watcher.Done()
-		select {
-		case <-buf.failed:
-			stopProcessGroup(cmd.Process.Pid)
-		case <-waitDone:
-		}
-	}()
-
-	waitErr := cmd.Wait()
-	close(waitDone)
-	watcher.Wait()
-
-	if sinkErr := buf.sinkError(); sinkErr != nil {
+	if err := outputWriter.Close(); err != nil {
 		stopProcessGroup(cmd.Process.Pid)
-		return buf.result(nil), fmt.Errorf("command output delivery failed: %w", sinkErr)
+		_ = outputReader.Close()
+		_ = cmd.Wait()
+		cancel()
+		return nil, fmt.Errorf("failed to close command output pipe: %w", err)
 	}
 
-	if stopped.Load() {
-		result := buf.result(nil)
-		if err := ctx.Err(); err != nil {
-			return result, fmt.Errorf("command canceled: %w", err)
+	return newExecution(runCtx, cancel, cmd, outputReader, stop), nil
+}
+
+type execution struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	cmd    *exec.Cmd
+	reader *os.File
+	stop   func()
+	eof    atomic.Bool
+
+	closeOnce sync.Once
+	waitOnce  sync.Once
+	closeDone chan struct{}
+	waitDone  chan struct{}
+	exitCode  *int
+	waitErr   error
+	closeErr  error
+}
+
+func newExecution(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	cmd *exec.Cmd,
+	reader *os.File,
+	stop func(),
+) *execution {
+	return &execution{
+		ctx:       ctx,
+		cancel:    cancel,
+		cmd:       cmd,
+		reader:    reader,
+		stop:      stop,
+		closeDone: make(chan struct{}),
+		waitDone:  make(chan struct{}),
+	}
+}
+
+func (e *execution) Read(p []byte) (int, error) {
+	n, err := e.reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		e.eof.Store(true)
+	}
+	return n, err
+}
+
+// Close stops an active execution, closes the stream and reaps the process.
+// It is safe to call before or after Wait, and more than once.
+func (e *execution) Close() error {
+	e.closeOnce.Do(func() {
+		if !e.eof.Load() {
+			e.cancel()
+			e.stop()
+		}
+		readerErr := e.reader.Close()
+		_, _ = e.Wait()
+		e.closeErr = readerErr
+		close(e.closeDone)
+	})
+	<-e.closeDone
+	return e.closeErr
+}
+
+// Wait waits for the process and its output cleanup. Call it after draining
+// the stream, or concurrently with a separate output reader. A nil exit code
+// means the exit code is unknown or unavailable.
+func (e *execution) Wait() (*int, error) {
+	e.waitOnce.Do(func() {
+		defer close(e.waitDone)
+		defer e.cancel()
+
+		waitErr := e.cmd.Wait()
+
+		if err := e.ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				e.waitErr = fmt.Errorf("%w: %w", ErrTimeout, context.DeadlineExceeded)
+			} else {
+				e.waitErr = fmt.Errorf("command canceled: %w", err)
+			}
+			return
 		}
 
-		return result, fmt.Errorf("%w: %w", ErrTimeout, context.DeadlineExceeded)
-	}
-
-	if waitErr == nil {
-		code := 0
-		return buf.result(&code), nil
-	}
-
-	var exitErr *exec.ExitError
-	if errors.As(waitErr, &exitErr) {
-		code := exitErr.ExitCode()
-		if code < 0 {
-			return buf.result(&code), fmt.Errorf("%w: %w", ErrAbnormalTermination, waitErr)
+		if waitErr == nil {
+			code := 0
+			e.exitCode = &code
+			return
 		}
-		return buf.result(&code), nil
-	}
 
-	return buf.result(nil), fmt.Errorf("command failed: %w", waitErr)
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			code := exitErr.ExitCode()
+			e.exitCode = &code
+			if code < 0 {
+				e.waitErr = fmt.Errorf("%w: %w", ErrAbnormalTermination, waitErr)
+			}
+			return
+		}
+
+		e.waitErr = fmt.Errorf("command failed: %w", waitErr)
+	})
+
+	<-e.waitDone
+	return cloneInt(e.exitCode), e.waitErr
 }
 
 // stopProcessGroup kills the whole process group of pid and waits until no
@@ -188,95 +240,6 @@ func stopProcessGroup(pid int) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-type boundedBuffer struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-	sink      io.Writer
-	sinkErr   error
-	failed    chan struct{}
-	failOnce  sync.Once
-}
-
-func newBoundedBuffer(limit int, sink io.Writer) *boundedBuffer {
-	return &boundedBuffer{
-		limit:  limit,
-		sink:   sink,
-		failed: make(chan struct{}),
-	}
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	remaining := b.limit - b.buf.Len()
-	kept := p
-	if len(kept) > remaining {
-		if remaining < 0 {
-			remaining = 0
-		}
-		kept = kept[:remaining]
-	}
-
-	if len(kept) > 0 {
-		_, _ = b.buf.Write(kept)
-		if b.sink != nil {
-			n, err := b.sink.Write(kept)
-			if err != nil {
-				b.recordSinkError(err)
-				return 0, err
-			}
-			if n < len(kept) {
-				b.recordSinkError(io.ErrShortWrite)
-				return 0, io.ErrShortWrite
-			}
-		}
-	}
-
-	if len(p) > remaining {
-		wasTruncated := b.truncated
-		b.truncated = true
-		if !wasTruncated {
-			if observer, ok := b.sink.(domain.TruncationObserver); ok {
-				if err := observer.MarkTruncated(); err != nil {
-					b.recordSinkError(err)
-					return 0, err
-				}
-			}
-		}
-	}
-
-	return len(p), nil
-}
-
-func (b *boundedBuffer) recordSinkError(err error) {
-	if b.sinkErr == nil {
-		b.sinkErr = err
-	}
-	b.failOnce.Do(func() {
-		close(b.failed)
-	})
-}
-
-func (b *boundedBuffer) sinkError() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.sinkErr
-}
-
-func (b *boundedBuffer) result(exitCode *int) Result {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return Result{
-		Output:    b.buf.String(),
-		ExitCode:  exitCode,
-		Truncated: b.truncated,
 	}
 }
 
@@ -309,4 +272,12 @@ func lookPath(program string) (string, error) {
 	}
 
 	return "", fmt.Errorf("program %q: %w", program, exec.ErrNotFound)
+}
+
+func cloneInt(value *int) *int {
+	if value == nil {
+		return nil
+	}
+	clone := *value
+	return &clone
 }
