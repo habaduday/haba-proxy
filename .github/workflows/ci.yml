@@ -13,7 +13,6 @@ concurrency:
 
 permissions:
   contents: read
-  # Lets Codecov authenticate without a stored token.
   id-token: write
 
 jobs:
@@ -43,7 +42,8 @@ jobs:
       - name: Test
         run: make test-cover
 
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+      - name: Upload coverage reports to Codecov
+        uses: codecov/codecov-action@v5
         with:
-          files: coverage.out
+          token: ${{ secrets.CODECOV_TOKEN }}
+          slug: habaduday/haba-proxy
