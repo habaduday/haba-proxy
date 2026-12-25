@@ -33,5 +33,5 @@ The agent (`habapa`) can run on a server, but nothing installs it there yet: a p
 - New code: `cmd/habapm` becomes a command-line application; `internal/application/agentclient` (generated client and the SSH-backed transport); `internal/application/deploy`; `internal/infrastructure/sshx`; `internal/infrastructure/inventory`.
 - The OpenAPI document in `docs/openapi/openapi.yml` is also used to generate the `habapm` client, so the agent and the manager share one contract.
 - New dependencies: a command-line framework, `golang.org/x/crypto/ssh`.
-- The agent binary is built for amd64 and arm64 and embedded into `habapm`. A separate make target produces `habapm`; the existing `make build` target is unchanged.
+- The agent binary is built for amd64 and arm64, compressed with gzip and embedded into `habapm`. A separate make target produces `habapm`; the existing `make build` target is unchanged.
 - Depends on the change `add-habapa-agent`, which provides the agent binary and the API document.

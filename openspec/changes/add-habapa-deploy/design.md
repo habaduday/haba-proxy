@@ -43,6 +43,8 @@ Facts found by reading the libraries, which shape the approach:
 - Non-Linux servers, or Linux servers without systemd.
 - Supporting CPU architectures other than amd64 and arm64.
 - Signing the agent binary. The SSH connection and the pinned host key are what protect the upload.
+- Publishing agent binaries on GitHub Releases, and the release pipeline for them. A later change.
+- Downloading the agent binary and uploading it to the server. This flow is planned for the later Android version of `habapm`, after the release pipeline exists.
 
 ## Decisions
 
@@ -115,24 +117,41 @@ Rules for `Run`:
 
 Rationale for checking on every command: `sudo -n` fails immediately when a password is needed, so the check costs one short command. Deciding once per connection would need extra state and could be wrong if `sudo` permission changes during a long deployment.
 
-`Upload` writes to a temporary file in the destination directory, sets owner and mode on it, and then renames it over the destination. A failure leaves no file at the destination. Content is sent on the command's standard input, so no SFTP subsystem is needed.
+`Upload` takes the content, its expected size, the destination path, the owner and the permission bits. It streams the content from a reader to the standard input of one remote command. That command writes to a temporary file in the destination directory, checks that the file has exactly the expected size, and only then sets owner and mode and renames it over the destination. If the size differs, or anything else fails, it removes the temporary file and exits with an error.
+
+The size check is what makes a broken content stream a failed upload instead of a truncated file at the destination. A stream that ends early, for example because a compressed agent binary did not decompress completely, still lets the remote command finish writing. Without the check, that command would go on and install the short file.
+
+No SFTP subsystem is needed, and nothing is written to local disk.
 
 Rationale: a failed upload must never replace a working agent binary or token with a partial file. The rename is atomic on the same file system.
 
 ### 5. Embedded agent binaries, built by a dedicated make target
 
-The agent is built twice, once per architecture, and both binaries are embedded into `habapm`:
+The agent is built twice, once per architecture, compressed with gzip and embedded into `habapm`:
 
 ```
 internal/agentbin/
   gen.go          go:generate directive: go run ./gen
   gen/main.go     generator: exits at once unless HABAPM_BUILD_AGENT is set;
-                  otherwise builds the two binaries and writes embed_gen.go
-  embed_gen.go    embed directives and an accessor by architecture (written by the generator)
-  dist/           habapa-linux-amd64, habapa-linux-arm64 (build output)
+                  otherwise builds the two binaries, compresses them and writes embed_gen.go
+  embed_gen.go    embed directives and an accessor by architecture, with each binary's
+                  decompressed size (written by the generator)
+  dist/           habapa-linux-amd64.gz, habapa-linux-arm64.gz (build output)
 ```
 
-Running the generator with `HABAPM_BUILD_AGENT` set builds `habapa` for both architectures into `dist/` and writes `embed_gen.go`. Neither the binaries nor the generated file are committed.
+Running the generator with `HABAPM_BUILD_AGENT` set builds `habapa` for both architectures with `CGO_ENABLED=0`, `-trimpath` and `-ldflags "-s -w"`, compresses each binary with gzip into `dist/`, and writes `embed_gen.go`. Neither the compressed binaries nor the generated file are committed.
+
+`CGO_ENABLED=0` matters because the binary is copied to another machine. It must not depend on a C library being present there.
+
+The binaries are stored compressed to keep `habapm` small. Measured on the current agent code:
+
+| | Raw | gzip |
+|---|---|---|
+| `habapa` linux/amd64 | 19.3 MB | 7.1 MB |
+| `habapa` linux/arm64 | 18.1 MB | 6.4 MB |
+| Both | 37.4 MB | 13.5 MB |
+
+gzip was chosen over zstd because gzip is part of the Go standard library, so `habapm` needs no extra dependency to decompress the agent during the upload. zstd would be smaller (11.0 MB for both) but needs a third-party package.
 
 `go generate` runs the generator with the package directory as its working directory, so the generator writes `embed_gen.go` and `dist/` into its current directory. It does not need to know the package path.
 
@@ -147,13 +166,24 @@ Reason for generating the embed file rather than writing it by hand: when an `em
 
 CI gains one step that runs `make build-habapm`, so a change that breaks the embedded build is caught.
 
-At deploy time `habapm` reads the server's CPU architecture with `uname -m` and selects `x86_64` for amd64 and `aarch64` for arm64. `--agent-bin <path>` uploads the given file instead and skips the architecture check.
+At deploy time `habapm` reads the server's CPU architecture with `uname -m` and selects `x86_64` for amd64 and `aarch64` for arm64. The compressed binary is decompressed while it is uploaded: the upload reads from a gzip reader over the embedded data, so the plain binary is never written to disk on the user's machine. The decompressed size of each embedded binary is stored next to it, so the upload can check that the whole binary arrived on the server. The gzip checksum is verified as well when the stream ends, and an error there fails the deployment.
+
+`--agent-bin <path>` uploads the given file instead and skips the architecture check. The override takes an uncompressed binary. A file in gzip format is rejected with an error that says so, because the compressed agent binaries in `dist/` are the files a developer is most likely to pass by mistake.
 
 Rationale: the manager and the agent always come from the same build, so their versions match by construction. The flag keeps development fast.
 
+The step that provides the agent binary for an architecture is the only place that knows where binaries come from. A later change can add a second source there without touching the rest of the deployment.
+
 Alternative considered: making `make build` produce the embedded binaries. Rejected because every build, including CI, would then cross-compile the agent for two architectures.
 
-Alternative considered: downloading the agent binary from a release server. Rejected because it needs network access from the server, a release process and signature verification.
+Alternative considered: embedding the binaries uncompressed. Rejected because it would make every `habapm` build 24 MB larger for no benefit. Decompressing during the upload costs almost nothing.
+
+Alternative considered: having the server download the agent from a public URL. Rejected for now. It fails on servers that cannot reach the download host, which is a realistic case for the servers this tool sets up, and it needs a release pipeline and checksums or signatures.
+
+Planned for later changes, not this one:
+
+- A GitHub release pipeline that publishes the agent binaries.
+- A download-then-upload flow, in which the manager downloads the agent and uploads it over SSH. It is intended for the later Android version of `habapm` and depends on the release pipeline, because a downloaded binary must be verified with a checksum or a signature before it is uploaded.
 
 ### 6. Deployment steps
 
@@ -162,9 +192,9 @@ The deployment runs these steps in order and stops at the first failure:
 1. Add the server to the list if it is new. Connect and verify the host key.
 2. Check the server: `uname -s` is `Linux` and `/run/systemd/system` exists.
 3. Read the CPU architecture with `uname -m`.
-4. Select the agent binary.
+4. Select the agent binary for that architecture: the embedded one, or the file given with `--agent-bin`.
 5. Write `/etc/habapa/agent.env` with mode `0600`, owner root. The token is generated on first deployment and reused afterwards.
-6. Upload the agent binary to `/usr/local/bin/habapa` with mode `0755`.
+6. Upload the agent binary to `/usr/local/bin/habapa` with mode `0755`. An embedded binary is decompressed during the upload.
 7. Write the systemd unit `/etc/systemd/system/habapa.service`.
 8. Run `systemctl daemon-reload`, `systemctl enable habapa`, then `systemctl restart habapa`.
 9. Wait for the agent, then run `echo_ok` and check the output.
@@ -257,7 +287,7 @@ internal/agentbin/
   gen.go                               go:generate directive
   gen/main.go                          generator (guarded), writes embed_gen.go and dist/
   embed_gen.go                         embed directives and accessor (generated)
-  dist/                                agent binaries (generated)
+  dist/                                compressed agent binaries (generated)
 Makefile                               build-habapm target added
 .github/workflows/ci.yml               step that runs make build-habapm
 .mockery.yml                           manager interfaces added
@@ -280,6 +310,8 @@ The generated client is generated into `internal/application/agentclient/gen`. I
 - [`habapm` cannot start an operation the agent has] → The operation table names every operation `habapm` can start. An operation added to the agent needs a new table row, and this is caught when the client is regenerated.
 - [`make generate` rebuilds the agent binaries] → The generator exits at once unless `HABAPM_BUILD_AGENT` is set, and only `make build-habapm` sets it.
 - [Version check makes development harder] → `--allow-version-mismatch` turns the check off for a single command.
+- [A compressed embedded agent binary does not decompress completely] → The upload checks the written file's size before it replaces the destination, so a short binary is never installed. The gzip checksum is verified as well, and any error fails the deployment.
+- [`habapm` is larger than its own code needs] → The two compressed agent binaries add about 13.5 MB. This is the accepted cost of deploying without network access to a download host.
 
 ## Migration Plan
 

@@ -50,6 +50,10 @@ Before installing, `habapm` SHALL check that the server runs Linux with systemd.
 - **WHEN** `habapm agent deploy` is run with a path to an agent binary
 - **THEN** that binary is installed instead of the embedded one and no architecture check is made
 
+#### Scenario: Custom agent binary is compressed
+- **WHEN** `habapm agent deploy` is run with a path to a file in gzip format
+- **THEN** `habapm` reports that the custom agent binary must be an uncompressed binary and installs nothing
+
 ### Requirement: Agent runs as a systemd service
 
 `habapm` SHALL install the agent as a systemd service that runs as root, is started at boot, is restarted when it exits with an error and is started at the end of the deployment.
