@@ -45,6 +45,7 @@ Facts found by reading the libraries, which shape the approach:
 - Signing the agent binary. The SSH connection and the pinned host key are what protect the upload.
 - Publishing agent binaries on GitHub Releases, and the release pipeline for them. A later change.
 - Downloading the agent binary and uploading it to the server. This flow is planned for the later Android version of `habapm`, after the release pipeline exists.
+- End-to-end tests for arm64 and for Ubuntu, and for the other SSH cases: a changed host key, a rejected fingerprint, a missing terminal, a user with and without passwordless `sudo`, and a server without systemd. A later change.
 
 ## Decisions
 
@@ -288,8 +289,16 @@ internal/agentbin/
   gen/main.go                          generator (guarded), writes embed_gen.go and dist/
   embed_gen.go                         embed directives and accessor (generated)
   dist/                                compressed agent binaries (generated)
-Makefile                               build-habapm target added
-.github/workflows/ci.yml               step that runs make build-habapm
+tests/e2e/
+  compose.yaml                         a fresh VPS in a container: systemd and sshd
+  server/Dockerfile                    debian:bookworm-slim with systemd, openssh-server and sudo
+  server/entrypoint.sh                 host keys and the test key for root on every start
+  e2e_test.go                          build tag, compose lifecycle and helpers
+  deploy_test.go                       deployment and the systemd service
+  client_test.go                       agent exec, agent status and the token check
+Makefile                               build-habapm and test-e2e targets added
+.github/workflows/ci.yml               step that runs make build-habapm, and an e2e job
+.golangci.yml                          e2e build tag, so the end-to-end tests are linted
 .mockery.yml                           manager interfaces added
 .gitignore                             embed_gen.go and bin/ entries
 ```
@@ -297,6 +306,52 @@ Makefile                               build-habapm target added
 `internal/domain` already holds the agent's job model, configuration, errors and interfaces from `add-habapa-agent`. The manager-side types are added to the same package, and their mocks are added to the existing `.mockery.yml`.
 
 The generated client is generated into `internal/application/agentclient/gen`. Its files are marked as generated in `.gitattributes`, as the server's generated files are, so that pull request diffs stay readable.
+
+### 10. End-to-end tests
+
+The unit tests use an in-process SSH server and mocks. They cannot show that the agent starts under systemd, that uploaded files have the right owner after `sudo`, or that a request from `habapm` reaches a running agent. The end-to-end tests therefore run the real `habapm` against a real server. Docker Compose provides the server, so that the same environment serves development and CI.
+
+```
+tests/e2e/
+  compose.yaml          one service, server: systemd as PID 1 and sshd
+  server/
+    Dockerfile          debian:bookworm-slim with systemd, openssh-server, sudo and iproute2
+    entrypoint.sh       prepares a fresh server on every start, then hands over to systemd
+  e2e_test.go           build tag, TestMain and the helpers
+  deploy_test.go        the deployment and the systemd service
+  client_test.go        agent exec, agent status and the token check
+```
+
+The `server` service stands in for a fresh VPS.
+
+- systemd runs as PID 1. On a host with cgroup v2 this needs `privileged: true`, a private cgroup namespace, the host's cgroup file system mounted read-write and `tmpfs` mounts for `/run` and `/run/lock`.
+- The entry point runs before `sshd`. It generates the host keys that are missing and installs the public key of the test for `root`. The key is passed in the `E2E_SSH_PUBKEY` environment variable.
+- `docker compose down` followed by `up` creates a new container with new host keys. That is a rebuilt server. `docker compose restart` keeps the container's file system and its host keys. That is a reboot.
+- A health check on the `ssh` service makes `docker compose up --wait` return only when the server accepts connections.
+
+Rules for the tests:
+
+- The package builds only with the tag `e2e`, so `go test ./...` and the normal CI job do not need Docker. The tag is added to the golangci-lint configuration, so the tests are linted as well.
+- The tests run `bin/habapm` as a subprocess. `TestMain` fails at once, naming `make build-habapm`, when the binary is missing. The tests do not build it, because that cross-compiles the agent for two architectures.
+- Every run gives `habapm` an empty configuration directory. `XDG_CONFIG_HOME`, `HOME` and `APPDATA` point to a temporary directory, so the server list of the user is never touched.
+- The private key is generated for each run. No private key is stored in the repository.
+- A test that meets the fingerprint prompt runs `habapm` in a pseudo-terminal and types the answer. The pseudo-terminal library is the only dependency the tests add.
+- A check on the server runs through `docker compose exec`, not through `habapm`, so the assertions do not depend on the code under test.
+- The tests run one after the other against one stack. A helper brings the server to the state a test needs: fresh, or with the agent installed.
+
+The first version has five tests:
+
+1. `TestDeploy_WhenFreshServer_ThenAgentIsInstalledAndWorks`. `habapm` exits with status 0 and prints `OK`. On the server the binary is owned by root with mode `0755`, the environment file is owned by root with mode `0600` and holds the token from the server list, and the unit file has the text from section 6. `systemctl is-enabled` and `systemctl is-active` succeed. The agent listens on `127.0.0.1:7700` and on no other address. Afterwards `agent exec echo_ok` and `agent status` succeed.
+2. `TestDeploy_WhenRunAgain_ThenBinaryIsReplacedAndTokenKept`. The binary on the server is replaced by a file that is not the agent. A deployment with no connection flags and no terminal installs the embedded binary again, keeps the token and asks nothing.
+3. `TestAgentService_WhenItIsKilled_ThenSystemdRestartsIt`. The agent is killed with `SIGKILL`. `echo_ok` answers again within ten seconds.
+4. `TestAgentService_WhenServerReboots_ThenAgentStartsByItself`. `docker compose restart` reboots the server. `echo_ok` answers without a new deployment.
+5. `TestAgentCommands_WhenStoredTokenIsWrong_ThenDeployAgainRestoresAccess`. The token in the server list is replaced by another value. `agent exec` reports that the token was not accepted and suggests deploying again. After a deployment, `agent exec echo_ok` prints `OK`.
+
+Rationale: each test checks a requirement of `agent-deploy` or `agent-client` in a way a unit test cannot. Tests 3 and 4 are the only way to check the service settings short of a real machine, because a container restart is a boot for the systemd inside it.
+
+`make test-e2e` runs `build-habapm` and then `go test -tags e2e -count=1 -timeout 15m ./tests/e2e/...`. CI gets a second job, `e2e`, which runs after the build job. It uploads no coverage, because the tests run a binary.
+
+The first task proves that systemd starts in the container, on a developer machine and on the CI runner. If it does not, the fallback is the same image with `sshd` started directly and a stub `systemctl` that records its calls and starts the agent itself. The fallback checks the files and the commands but not systemd's behaviour, and tests 3 and 4 are dropped.
 
 ## Risks / Trade-offs
 
@@ -312,6 +367,8 @@ The generated client is generated into `internal/application/agentclient/gen`. I
 - [Version check makes development harder] → `--allow-version-mismatch` turns the check off for a single command.
 - [A compressed embedded agent binary does not decompress completely] → The upload checks the written file's size before it replaces the destination, so a short binary is never installed. The gzip checksum is verified as well, and any error fails the deployment.
 - [`habapm` is larger than its own code needs] → The two compressed agent binaries add about 13.5 MB. This is the accepted cost of deploying without network access to a download host.
+- [systemd does not start in the container] → The first task proves it on a developer machine and on the CI runner. If it fails there, the tests use the same image with `sshd` started directly and a stub `systemctl`, and the two tests of systemd's behaviour are dropped.
+- [The end-to-end tests need Docker and take minutes] → They run only with the `e2e` tag and in their own CI job, so `make test` and the normal CI job are unchanged.
 
 ## Migration Plan
 

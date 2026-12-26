@@ -14,6 +14,7 @@ The agent (`habapa`) can run on a server, but nothing installs it there yet: a p
 - Generate an API client from the agent's OpenAPI document and make it connect to the agent through the SSH connection.
 - Add the command `habapm agent exec <operation>`, which starts an operation on a server's agent, waits for the job to finish and prints its output. Deployment uses it with `echo_ok` as the final check.
 - Add the command `habapm agent status`, which reports the agent's version, server hostname, operating system and CPU architecture.
+- Add an end-to-end test environment under `tests/e2e/`: a Docker Compose file that starts a fresh server with systemd and `sshd`, and tests that run `habapm` against it.
 
 ## Capabilities
 
@@ -30,8 +31,8 @@ The agent (`habapa`) can run on a server, but nothing installs it there yet: a p
 
 ## Impact
 
-- New code: `cmd/habapm` becomes a command-line application; `internal/application/agentclient` (generated client and the SSH-backed transport); `internal/application/deploy`; `internal/infrastructure/sshx`; `internal/infrastructure/inventory`.
+- New code: `cmd/habapm` becomes a command-line application; `internal/application/agentclient` (generated client and the SSH-backed transport); `internal/application/deploy`; `internal/infrastructure/sshx`; `internal/infrastructure/inventory`; `tests/e2e` (the end-to-end tests and their Docker Compose environment).
 - The OpenAPI document in `docs/openapi/openapi.yml` is also used to generate the `habapm` client, so the agent and the manager share one contract.
-- New dependencies: a command-line framework, `golang.org/x/crypto/ssh`.
+- New dependencies: a command-line framework, `golang.org/x/crypto/ssh`, and a pseudo-terminal library (`creack/pty`) used only by the end-to-end tests.
 - The agent binary is built for amd64 and arm64, compressed with gzip and embedded into `habapm`. A separate make target produces `habapm`; the existing `make build` target is unchanged.
 - Depends on the change `add-habapa-agent`, which provides the agent binary and the API document.

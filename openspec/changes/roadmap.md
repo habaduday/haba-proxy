@@ -256,6 +256,9 @@ Scope of `add-habapa-deploy`:
 - The agent binaries are embedded in `habapm`. `make build-habapm` builds them
   for both architectures, compresses them and builds `habapm`. `make build` and
   `make generate` are unchanged.
+- An end-to-end test environment in `tests/e2e/`: a server with systemd and
+  `sshd` in Docker Compose, and tests that run `habapm` against it. The other
+  SSH cases and other distributions are left to a later change.
 
 A deployment runs nine steps and stops at the first failure: add the server,
 check for Linux and systemd, read the CPU architecture, choose the binary, write
@@ -429,6 +432,10 @@ None of these is planned. They are kept here so they are not lost.
   Today the job is cancelled.
 - **Checking Windows antivirus tools** against a `habapm` build that contains the
   embedded agent binaries. Not tested yet.
+- **More end-to-end tests.** A changed host key after a rebuild, a rejected
+  fingerprint, no terminal, a user with and without passwordless `sudo`, a
+  server without systemd, Ubuntu and arm64. They extend the end-to-end
+  environment of step 2.
 
 Two things to keep in mind for steps 3 and 4:
 
